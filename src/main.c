@@ -1,69 +1,40 @@
 #include "stm32f4xx_hal.h"
-#include <stdbool.h>
 #include <stdio.h>
 
-#define GPIO_PORT GPIOA
-#define LED_PIN GPIO_PIN_1
-#define LDR_PIN GPIO_PIN_0
-#define LED_ACTIVE_HIGH 1
+volatile uint8_t button_pressed = 0;   // флаг: ISR ставить, main читає
+volatile uint32_t press_time = 0;      // момент останнього натискання (ISR пише)
 
-#define TH_DARK 2100
-#define TH_LIGHT 2700
-
-#define LDR_PERIOD_MS 20U   /* 50 Hz */
-#define VREF_PERIOD_MS 100U /* 10 Hz */
-
-/* ---------- VREFINT calibration ----------
- *   VDDA [mV] = 3300 * VREFINT_CAL / VREFINT_DATA
- *   Vin  [mV] = raw * VDDA / 4095
- * VREFINT_CAL: factory value measured at VDDA = 3.3 V, 30 C
- * (STM32F411: address 0x1FFF7A2A, check the datasheet table).
- */
-#define VDDA_NOMINAL_MV 3300U
-#define VREFINT_AVG_N 8 /* average of the last N VREFINT samples, 1 = no averaging */
-
-/* ---------- globals (shared with ISR context) ---------- */
-ADC_HandleTypeDef hadc1;
 UART_HandleTypeDef huart2;
 
-volatile uint16_t g_raw = 0;
-volatile bool g_new = false;
-volatile bool g_dark = false;
-volatile uint16_t g_vdda_mv = VDDA_NOMINAL_MV; /* updated by the injected-group interrupt */
+static void GPIO_Init(void);
+static void UART2_Init(void);
 
-/* ---------- helpers ---------- */
-static void led_set(int on)
+int main(void)
 {
-    GPIO_PinState s = (on == LED_ACTIVE_HIGH) ? GPIO_PIN_SET : GPIO_PIN_RESET;
-    HAL_GPIO_WritePin(GPIO_PORT, LED_PIN, s);
+    HAL_Init();          // SysTick, групи пріоритетів NVIC
+    GPIO_Init();
+    UART2_Init();
+
+    uint32_t prev_press = 0;
+
+    printf("UART ready\r\n");
+
+    while (1)
+    {
+        if (button_pressed)
+        {
+            button_pressed = 0;
+            uint32_t now = press_time;
+            uint32_t time_lost = now - prev_press;
+            prev_press = now;
+            HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+
+            printf("Time from last press: %lu ms\n", (unsigned long)time_lost);
+        }
+        // тут може бути будь-яка інша робота
+    }
 }
 
-static void GPIO_Init(void)
-{
-    __HAL_RCC_GPIOA_CLK_ENABLE();
-
-    GPIO_InitTypeDef g = {0};
-
-    g.Pin = LED_PIN; /* LED output */
-    g.Mode = GPIO_MODE_OUTPUT_PP;
-    g.Pull = GPIO_NOPULL;
-    g.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(GPIO_PORT, &g);
-    led_set(0);
-
-    g.Pin = GPIO_PIN_2; /* USART2 TX */
-    g.Mode = GPIO_MODE_AF_PP;
-    g.Pull = GPIO_PULLUP;
-    g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-    g.Alternate = GPIO_AF7_USART2;
-    HAL_GPIO_Init(GPIO_PORT, &g);
-
-    g.Pin = LDR_PIN; /* LDR input */
-    g.Mode = GPIO_MODE_ANALOG;
-    g.Pull = GPIO_NOPULL;
-    g.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(GPIO_PORT, &g);
-}
 
 static void UART2_Init(void)
 {
@@ -80,168 +51,76 @@ static void UART2_Init(void)
     HAL_UART_Init(&huart2);
 }
 
-static void ADC_Init(void)
+
+static void GPIO_Init(void)
 {
-    __HAL_RCC_ADC1_CLK_ENABLE();
+    GPIO_InitTypeDef gpio = {0};
 
-    hadc1.Instance = ADC1;
-    hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
-    hadc1.Init.Resolution = ADC_RESOLUTION_12B;
-    hadc1.Init.ScanConvMode = DISABLE;
-    hadc1.Init.ContinuousConvMode = DISABLE;
-    hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
-    hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
-    hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
-    hadc1.Init.NbrOfConversion = 1;
-    hadc1.Init.DMAContinuousRequests = DISABLE;
-    hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
-    HAL_ADC_Init(&hadc1);
+    // 1. Подати тактування на блоки
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_SYSCFG_CLK_ENABLE();
 
-    ADC_ChannelConfTypeDef ch = {0};
+    // 2. LED на PC13: звичайний вихід
+    gpio.Pin   = GPIO_PIN_13;
+    gpio.Mode  = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull  = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOC, &gpio);
 
-    ch.Channel = ADC_CHANNEL_0;
-    ch.Rank = 1;
-    ch.SamplingTime = ADC_SAMPLETIME_480CYCLES;
-    HAL_ADC_ConfigChannel(&hadc1, &ch);
+    // 3. Кнопка на PA0: вхід із перериванням по спадаючому фронту
+    gpio.Pin  = GPIO_PIN_0;
+    gpio.Mode = GPIO_MODE_IT_FALLING;
+    gpio.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    gpio.Pin = GPIO_PIN_2; /* USART2 TX */
+    gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Pull = GPIO_PULLUP;
+    gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    gpio.Alternate = GPIO_AF7_USART2;
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    // 4. Дозволити це переривання в NVIC
+    HAL_NVIC_SetPriority(EXTI0_IRQn, 2, 0);
+    HAL_NVIC_EnableIRQ(EXTI0_IRQn);
 }
 
-void Error_Handler(void);
-
-static bool ldr_read(void)
+// 5. Обробник: ім'я має точно збігатися з таблицею векторів
+void EXTI0_IRQHandler(void)
 {
-    HAL_ADC_Start(&hadc1);
-    bool status = HAL_ADC_PollForConversion(&hadc1, LDR_PERIOD_MS) == HAL_OK;
-    if (status)
-    {
-        g_raw = (uint16_t)HAL_ADC_GetValue(&hadc1);
-        g_new = true;
-
-        if (!g_dark && g_raw < TH_DARK)
-        {
-            g_dark = true;
-            led_set(1);
-        }
-        else if (g_dark && g_raw > TH_LIGHT)
-        {
-            g_dark = false;
-            led_set(0);
-        }
-    }
-    return status;
+    HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_0);
 }
 
-int main(void)
+// 6. Твоя реакція на подію
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
-    HAL_Init();
-    GPIO_Init();
-    UART2_Init();
+    static uint32_t last_tick = 0;     // static: значення живе між викликами
 
-    ADC_Init();
-
-    setvbuf(stdout, NULL, _IONBF, 0); /* no buffering: text appears immediately */
-    
-    while (1)
+    if (GPIO_Pin == GPIO_PIN_0)
     {
-
-        if (ldr_read())
+        uint32_t now = HAL_GetTick();  // мілісекунди від старту
+        if (now - last_tick > 50)
         {
-            uint16_t raw = g_raw;
-            uint32_t vdda = g_vdda_mv;
-            g_new = false;
-
-            uint32_t before = raw * VDDA_NOMINAL_MV / 4095u;
-            uint32_t after = raw * vdda / 4095u;
-
-            printf("raw=%u  vdda=%u mV  before=%u mV  after=%u mV  diff=%d mV\r\n",
-                   (unsigned)raw, (unsigned)vdda, (unsigned)before, (unsigned)after,
-                   (int)after - (int)before);
+            button_pressed = 1;
+            press_time = now;
+            last_tick = now;
         }
     }
 }
 
-#ifdef __cplusplus
-extern "C"
+
+
+// Перенаправлення printf -> USART2 (newlib викликає _write для stdout)
+int _write(int file, char *ptr, int len)
 {
-#endif
-    /* ---------------- Interrupt handlers ---------------- */
-
-    void SysTick_Handler(void)
-    {
-        HAL_IncTick();
-    }
-
-    int _write(int fd, char *ptr, int len)
-    {
-        (void)fd;
-        HAL_UART_Transmit(&huart2, (uint8_t *)ptr, (uint16_t)len, HAL_MAX_DELAY);
-        return len;
-    }
-
-    void ADC_IRQHandler(void)
-    {
-        HAL_ADC_IRQHandler(&hadc1);
-    }
-
-    /* ---------------- Callbacks ---------------- */
-
-    void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
-    {
-        if (ADC1 == hadc->Instance)
-        {
-            g_raw = (uint16_t)HAL_ADC_GetValue(hadc);
-            g_new = true;
-
-            if (!g_dark && g_raw < TH_DARK)
-            {
-                g_dark = true;
-                led_set(1);
-            }
-            else if (g_dark && g_raw > TH_LIGHT)
-            {
-                g_dark = false;
-                led_set(0);
-            }
-        }
-    }
-
-    void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
-    {
-        static uint16_t buf[VREFINT_AVG_N];
-        static uint32_t sum = 0;
-        static uint8_t idx = 0;
-        static uint8_t cnt = 0;
-
-        if (ADC1 != hadc->Instance)
-        {
-            return;
-        }
-        uint16_t data = (uint16_t)HAL_ADCEx_InjectedGetValue(hadc, ADC_INJECTED_RANK_1);
-        sum -= buf[idx];
-        buf[idx] = data;
-        sum += data;
-        idx = (idx + 1) % VREFINT_AVG_N;
-
-        if (cnt < VREFINT_AVG_N)
-        {
-            cnt++;
-        }
-
-        uint32_t avg = sum / cnt;
-
-        if (0 != avg)
-        {
-            g_vdda_mv = VDDA_NOMINAL_MV * (*VREFINT_CAL_ADDR) / avg;
-        }
-    }
-
-#ifdef __cplusplus
+    (void)file;
+    HAL_UART_Transmit(&huart2, (uint8_t *)ptr, (uint16_t)len, HAL_MAX_DELAY);
+    return len;
 }
-#endif
 
-void Error_Handler(void)
+// Потрібен для HAL_Delay / HAL_GetTick, якщо в тебе немає stm32f4xx_it.c
+void SysTick_Handler(void)
 {
-    __disable_irq();
-    while (1)
-    {
-    }
+    HAL_IncTick();
 }
